@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <title>PS5 DualSense Тест</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #12141a; color: #fff; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; }
+    h1 { font-size: 20px; margin-bottom: 8px; }
+    #status { font-size: 14px; color: #fbbf24; background: rgba(251,191,36,0.15); padding: 6px 14px; border-radius: 16px; margin-bottom: 14px; }
+    canvas { background: #1a1d26; border: 1px solid #2c313f; border-radius: 16px; max-width: 95vw; }
+    .bar { margin-top: 14px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: center; }
+    button { background: #0070d1; color: #fff; border: none; padding: 10px 16px; border-radius: 8px; font-size: 14px; cursor: pointer; }
+    button:hover { background: #005bb5; }
+    button.sec { background: #2c313f; }
+    .info { font-size: 13px; color: #94a3b8; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <h1>Тест PS5 DualSense</h1>
+  <div id="status">Нажмите любую кнопку на геймпаде...</div>
+  <canvas id="c" width="840" height="480"></canvas>
+  <div class="bar">
+    <button class="sec" id="hidBtn">Включить WebHID</button>
+    <button id="vib">Тест вибрации</button>
+    <span class="info" id="coords">L: (0.00, 0.00) | R: (0.00, 0.00)</span>
+  </div>
+  <script>
+    const ctx = document.getElementById('c').getContext('2d'), statusEl = document.getElementById('status'), coordsEl = document.getElementById('coords');
+    let gpIdx = null, hidDev = null;
+    const state = { axes: new Float32Array(4), l2: 0, r2: 0, btns: new Uint8Array(19) };
+    function calcCrc32(buf) {
+      let crc = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        crc ^= buf.at(i);
+        for (let k = 0; k < 8; k++) crc = (crc & 1) ? (0xedb88320 ^ (crc >>> 1)) : (crc >>> 1);
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    }
+    function parseHID(id, d) {
+      const o = (id === 0x31) ? 1 : 0;
+      if (d.byteLength < o + 10) return;
+      state.axes.set([(d.getUint8(o) - 128) / 128, (d.getUint8(o + 1) - 128) / 128, (d.getUint8(o + 2) - 128) / 128, (d.getUint8(o + 3) - 128) / 128]);
+      state.l2 = d.getUint8(o + 4) / 255; state.r2 = d.getUint8(o + 5) / 255;
+      const b0 = d.getUint8(o + 7), b1 = d.getUint8(o + 8), b2 = d.getUint8(o + 9), dp = b0 & 15;
+      state.btns.set([
+        b0 & 32 ? 1 : 0, b0 & 64 ? 1 : 0, b0 & 16 ? 1 : 0, b0 & 128 ? 1 : 0,
+        b1 & 1 ? 1 : 0, b1 & 2 ? 1 : 0, 0, 0,
+        b1 & 16 ? 1 : 0, b1 & 32 ? 1 : 0, b1 & 64 ? 1 : 0, b1 & 128 ? 1 : 0,
+        (dp === 0 || dp === 1 || dp === 7) ? 1 : 0, (dp === 3 || dp === 4 || dp === 5) ? 1 : 0,
+        (dp === 5 || dp === 6 || dp === 7) ? 1 : 0, (dp === 1 || dp === 2 || dp === 3) ? 1 : 0,
+        b2 & 1 ? 1 : 0, b2 & 2 ? 1 : 0, b2 & 4 ? 1 : 0
+      ]);
+    }
+    async function attachHID(dev) {
+      hidDev = dev;
+      if (!hidDev.opened) await hidDev.open();
+      hidDev.addEventListener('inputreport', (e) => parseHID(e.reportId, e.data));
+      statusEl.textContent = 'WebHID активен: ' + hidDev.productName; statusEl.style.color = '#38bdf8';
+    }
+    async function connectHID(ask) {
+      if (!navigator.hid) return alert('Нужен Chrome или Edge');
+      const saved = await navigator.hid.getDevices();
+      const ex = saved.find(d => d.vendorId === 0x054c && d.productId === 0x0ce6);
+      if (ex) return attachHID(ex);
+      if (!ask) return;
+      const list = await navigator.hid.requestDevice({ filters: [{ vendorId: 0x054c, productId: 0x0ce6 }] });
+      if (list.length) await attachHID(list.at(0));
+    }
+    connectHID(false).catch(() => {});
+    document.getElementById('hidBtn').onclick = () => connectHID(true).catch(e => alert(e.message));
+    document.getElementById('vib').onclick = async () => {
+      try {
+        if (!hidDev || !hidDev.opened) await connectHID(true);
+        if (!hidDev) return;
+        const isBT = hidDev.collections.some(c => c.outputReports && c.outputReports.some(r => r.reportId === 0x31));
+        const send = async (l, r) => {
+          if (!isBT) {
+            const u = new Uint8Array(47); u.set([3, 4, r, l], 0);
+            await hidDev.sendReport(2, u);
+          } else {
+            const bt = new Uint8Array(77); bt.set([2, 3, 4, r, l], 0);
+            const cb = new Uint8Array(75); cb.set([0xa2, 0x31], 0); cb.set(bt.subarray(0, 73), 2);
+            const crc = calcCrc32(cb);
+            bt.set([crc & 255, (crc >>> 8) & 255, (crc >>> 16) & 255, (crc >>> 24) & 255], 73);
+            await hidDev.sendReport(0x31, bt);
+          }
+        };
+        await send(255, 255); setTimeout(() => send(0, 0), 500);
+      } catch (e) { alert('Ошибка вибрации: ' + e.message); }
+    };
+    window.addEventListener('gamepadconnected', (e) => { gpIdx = e.gamepad.index; if (!hidDev) { statusEl.textContent = 'Подключено: ' + e.gamepad.id; statusEl.style.color = '#4ade80'; } });
+    window.addEventListener('gamepaddisconnected', () => { gpIdx = null; if (!hidDev) { statusEl.textContent = 'Геймпад отключен'; statusEl.style.color = '#f87171'; } });
+    function rect(x, y, w, h, r, f, s) {
+      ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h);
+      if (f) { ctx.fillStyle = f; ctx.fill(); } if (s) { ctx.strokeStyle = s; ctx.lineWidth = 2; ctx.stroke(); }
+    }
+    function btn(x, y, r, on, t, col) {
+      ctx.beginPath(); ctx.arc(x, y, r, 0, 6.29);
+      ctx.fillStyle = on ? (col || '#00d2ff') : '#252a37'; ctx.fill();
+      ctx.strokeStyle = on ? '#fff' : '#4a5268'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = on ? '#000' : '#cbd5e1'; ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(t, x, y);
+    }
+    function stick(bx, by, ax, ay, on, lbl) {
+      ctx.beginPath(); ctx.arc(bx, by, 36, 0, 6.29); ctx.fillStyle = '#09090b'; ctx.fill(); ctx.strokeStyle = '#3f3f46'; ctx.stroke();
+      btn(bx + ax * 22, by + ay * 22, 22, on, lbl, '#00d2ff');
+    }
+    function loop() {
+      if (!hidDev || !hidDev.opened) {
+        const gps = navigator.getGamepads ? Array.from(navigator.getGamepads()) : null;
+        if (gps && gpIdx === null) {
+          const i = gps.findIndex(g => g);
+          if (i !== -1) { gpIdx = i; statusEl.textContent = 'Подключено: ' + gps.at(i).id; statusEl.style.color = '#4ade80'; }
+        }
+        const gp = (gps && gpIdx !== null) ? gps.at(gpIdx) : null;
+        if (gp) {
+          state.axes.set([gp.axes.at(0) || 0, gp.axes.at(1) || 0, gp.axes.at(2) || 0, gp.axes.at(3) || 0]);
+          state.l2 = gp.buttons.at(6) ? gp.buttons.at(6).value : 0; state.r2 = gp.buttons.at(7) ? gp.buttons.at(7).value : 0;
+          for (let i = 0; i < 19; i++) state.btns.set([gp.buttons.at(i)?.pressed ? 1 : 0], i);
+        }
+      }
+      const b = (i) => state.btns.at(i) === 1, a = (i) => state.axes.at(i), cx = 420;
+      ctx.clearRect(0, 0, 840, 480);
+      rect(170, 25, 110, 24, 6, '#1e222d', '#4a5268'); if (state.l2 > 0) rect(170, 25, 110 * state.l2, 24, 6, '#00d2ff');
+      rect(560, 25, 110, 24, 6, '#1e222d', '#4a5268'); if (state.r2 > 0) rect(560, 25, 110 * state.r2, 24, 6, '#00d2ff');
+      ctx.fillStyle = '#fff'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('L2: ' + Math.round(state.l2 * 100) + '%', 225, 41); ctx.fillText('R2: ' + Math.round(state.r2 * 100) + '%', 615, 41);
+      rect(170, 60, 110, 26, 7, b(4) ? '#00d2ff' : '#252a37', '#4a5268'); rect(560, 60, 110, 26, 7, b(5) ? '#00d2ff' : '#252a37', '#4a5268');
+      ctx.fillStyle = b(4) ? '#000' : '#fff'; ctx.fillText('L1', 225, 77); ctx.fillStyle = b(5) ? '#000' : '#fff'; ctx.fillText('R1', 615, 77);
+      ctx.beginPath(); ctx.moveTo(cx - 210, 105); ctx.lineTo(cx + 210, 105);
+      ctx.bezierCurveTo(cx + 290, 105, cx + 330, 325, cx + 275, 405); ctx.bezierCurveTo(cx + 245, 440, cx + 205, 405, cx + 170, 325);
+      ctx.lineTo(cx - 170, 325); ctx.bezierCurveTo(cx - 205, 405, cx - 245, 440, cx - 275, 405); ctx.bezierCurveTo(cx - 330, 325, cx - 290, 105, cx - 210, 105);
+      ctx.fillStyle = '#f1f5f9'; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = '#334155'; ctx.stroke();
+      rect(cx - 105, 115, 210, 100, 10, b(17) ? '#38bdf8' : '#e2e8f0', '#00d2ff');
+      rect(cx - 135, 130, 14, 24, 5, b(8) ? '#00d2ff' : '#cbd5e1', '#475569'); rect(cx + 121, 130, 14, 24, 5, b(9) ? '#00d2ff' : '#cbd5e1', '#475569');
+      btn(cx - 185, 158, 15, b(12), '▲'); btn(cx - 185, 222, 15, b(13), '▼'); btn(cx - 217, 190, 15, b(14), '◀'); btn(cx - 153, 190, 15, b(15), '▶');
+      btn(cx + 185, 156, 17, b(3), '△', '#4ade80'); btn(cx + 219, 190, 17, b(1), '○', '#f87171'); btn(cx + 185, 224, 17, b(0), '✕', '#60a5fa'); btn(cx + 151, 190, 17, b(2), '□', '#f472b6');
+      btn(cx, 265, 15, b(16), 'PS', '#38bdf8'); rect(cx - 18, 295, 36, 9, 4, b(18) ? '#f59e0b' : '#3f3f46', '#71717a');
+      stick(cx - 95, 275, a(0), a(1), b(10), 'L3'); stick(cx + 95, 275, a(2), a(3), b(11), 'R3');
+      coordsEl.textContent = 'L: (' + a(0).toFixed(2) + ', ' + a(1).toFixed(2) + ') | R: (' + a(2).toFixed(2) + ', ' + a(3).toFixed(2) + ')';
+      requestAnimationFrame(loop);
+    }
+    loop();
+  </script>
+</body>
+</html>
